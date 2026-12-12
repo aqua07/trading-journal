@@ -18,25 +18,67 @@ async function restore() {
 }
 
 // ─── Conversion ───────────────────────────────────────────────────────────────
+// CME futures contract specs, keyed by root symbol.
+const CONTRACT_SPECS = {
+  MNQ: { tickSize:0.25, tickValue:0.50,  pointValue:2    },
+  NQ:  { tickSize:0.25, tickValue:5,     pointValue:20   },
+  MES: { tickSize:0.25, tickValue:1.25,  pointValue:5    },
+  ES:  { tickSize:0.25, tickValue:12.50, pointValue:50   },
+  MYM: { tickSize:1.0,  tickValue:0.50,  pointValue:0.50 },
+  YM:  { tickSize:1.0,  tickValue:5,     pointValue:5    },
+  MGC: { tickSize:0.10, tickValue:1,     pointValue:10   },
+  GC:  { tickSize:0.10, tickValue:10,    pointValue:100  },
+  M2K: { tickSize:0.10, tickValue:0.50,  pointValue:5    },
+  RTY: { tickSize:0.10, tickValue:5,     pointValue:50   },
+};
+// Unknown symbols: treat 1 tick = $1, 1 point = $1 (i.e. show dollars) and warn once per symbol.
+const GENERIC_SPEC = { tickSize:1, tickValue:1, pointValue:1 };
+const warnedSymbols = new Set();
+
+// "MYMZ6" → "MYM", "MNQZ26" → "MNQ", "/ESH5" → "ES", "NQ" → "NQ"
+function rootSymbol(sym) {
+  const s = (sym||"").toUpperCase().trim().replace(/^\//, "").split(/[\s.:]/)[0];
+  if (CONTRACT_SPECS[s]) return s;
+  const m = s.match(/^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$/);
+  if (m && CONTRACT_SPECS[m[1]]) return m[1];
+  return s;
+}
+function contractSpec(sym) {
+  const root = rootSymbol(sym);
+  const spec = CONTRACT_SPECS[root];
+  if (spec) return spec;
+  if (!warnedSymbols.has(root)) {
+    warnedSymbols.add(root);
+    console.warn("[contract specs] Unknown symbol \""+sym+"\" (root \""+root+"\") — using generic $1/tick, $1/point. Add it to CONTRACT_SPECS.");
+  }
+  return GENERIC_SPEC;
+}
+
 function fromDollar(d, mode, sym="MNQ") {
-  const s=(sym||"").toUpperCase();
-  if (mode==="ticks")  return d / (s.includes("MNQ")?0.5 : s.includes("NQ")?5 : 0.25);
-  if (mode==="points") return d / (s.includes("MNQ")?2   : s.includes("NQ")?20: 1);
+  if (mode==="ticks")  return d / contractSpec(sym).tickValue;
+  if (mode==="points") return d / contractSpec(sym).pointValue;
   return d;
 }
 function toDollar(v, mode, sym="MNQ") {
-  const x=parseFloat(v)||0; const s=(sym||"").toUpperCase();
-  if (mode==="ticks")  return x * (s.includes("MNQ")?0.5 : s.includes("NQ")?5 : 0.25);
-  if (mode==="points") return x * (s.includes("MNQ")?2   : s.includes("NQ")?20: 1);
+  const x=parseFloat(v)||0;
+  if (mode==="ticks")  return x * contractSpec(sym).tickValue;
+  if (mode==="points") return x * contractSpec(sym).pointValue;
   return x;
 }
-const fmt=(d,mode,sym="MNQ")=>{
-  const sign=d<0?"-":"";
-  const a=Math.abs(d);
+// Sum of trade P&L in the given mode, converting each trade with its own contract spec.
+const sumUnits = (ts, mode) => ts.reduce((s,t)=>s+fromDollar(t.pnl,mode,t.symbol),0);
+// Format a value that is already in `mode` units.
+const fmtUnits=(v,mode)=>{
+  const sign=v<0?"-":"";
+  const a=Math.abs(v);
   if(mode==="dollars") return sign+"$"+a.toFixed(2);
-  const v=Math.abs(fromDollar(d,mode,sym));
-  return sign+v.toFixed(mode==="ticks"?1:2)+(mode==="ticks"?" tks":" pts");
+  return sign+a.toFixed(mode==="ticks"?1:2)+(mode==="ticks"?" tks":" pts");
 };
+const fmt=(d,mode,sym="MNQ")=>fmtUnits(fromDollar(d,mode,sym),mode);
+// Format the combined P&L of a list of trades (mixed symbols convert correctly).
+const fmtTrades=(ts,mode)=>fmtUnits(sumUnits(ts,mode),mode);
+// Images on a trade; older trades stored a single `screenshot` string.
+const tradeImages = (t) => Array.isArray(t.screenshots) ? t.screenshots : (t.screenshot ? [t.screenshot] : []);
 
 function normDate(raw) {
   if (!raw) return new Date().toISOString().split("T")[0];
@@ -157,7 +199,7 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [newTag, setNewTag] = useState("");
   const [newCat, setNewCat] = useState("");
-  const [newTrade, setNewTrade] = useState({ date:"", symbol:"MNQ", side:"long", entry:"", exit:"", shares:"", notes:"", screenshot:null, tags:[], account:"Unassigned" });
+  const [newTrade, setNewTrade] = useState({ date:"", symbol:"MNQ", side:"long", entry:"", exit:"", shares:"", notes:"", screenshots:[], tags:[], account:"Unassigned" });
   const [newExpense, setNewExpense] = useState({ date:"", description:"", category:"", amount:"", amountMode:"ticks", notes:"" });
   const fileRef = useRef(); const ssRef = useRef(); const ssRef2 = useRef();
 
@@ -165,7 +207,7 @@ export default function App() {
     (async () => {
       const d = await restore();
       if (d) {
-        setTrades(d.trades||[]); setTags(d.tags||[]); setExpenses(d.expenses||[]);
+        setTrades((d.trades||[]).map(t=>{ const {screenshot,...rest}=t; return {...rest,screenshots:tradeImages(t)}; })); setTags(d.tags||[]); setExpenses(d.expenses||[]);
         setExpCats(d.expCats||[]); setImports(d.imports||[]); setDayNotes(d.dayNotes||{});
         setPnlMode(d.pnlMode||"ticks"); setAccountNames(d.accountNames||{});
       }
@@ -211,7 +253,7 @@ export default function App() {
       const ts = filteredTrades.filter(t => acctOf(t) === id);
       const w = ts.filter(t => t.pnl > 0).length;
       const pnl = ts.reduce((s,t) => s + t.pnl, 0);
-      return { id, label: accountNames[id]||id, pnl, n: ts.length, wr: ts.length ? (w/ts.length*100).toFixed(1) : "0.0" };
+      return { id, label: accountNames[id]||id, pnl, ts, n: ts.length, wr: ts.length ? (w/ts.length*100).toFixed(1) : "0.0" };
     }).filter(a => a.n > 0);
   }, [showAccountBreakdown, breakdownAccountIds, filteredTrades, accountNames]);
 
@@ -239,6 +281,17 @@ export default function App() {
              wr:src.length?(W.length/src.length*100).toFixed(1):0,
              aw, al, pf:al>0?(aw/al).toFixed(2):"N/A", n:src.length, totalExp };
   }, [filteredTrades, expenses]);
+
+  // Stats in the current display mode — each trade converted with its own contract spec.
+  // Expenses are entered against MNQ, so they convert with the MNQ spec.
+  const statsU = useMemo(() => {
+    const W = filteredTrades.filter(t=>t.pnl>0), L = filteredTrades.filter(t=>t.pnl<0);
+    const tot = sumUnits(filteredTrades,pnlMode);
+    const totalExp = fromDollar(stats.totalExp,pnlMode,"MNQ");
+    return { tot, totalExp, net:tot-totalExp,
+             aw: W.length ? sumUnits(W,pnlMode)/W.length : 0,
+             al: L.length ? Math.abs(sumUnits(L,pnlMode)/L.length) : 0 };
+  }, [filteredTrades, stats, pnlMode]);
 
   const equity = useMemo(() => {
     let c=0;
@@ -319,7 +372,7 @@ export default function App() {
             date: sessionDate(exitFill.time), time: exitFill.time, entryTime: entryFill.time,
             symbol: f.symbol, side, account: f.account,
             entry: entryFill.price, exit: exitFill.price, shares: qty,
-            pnl: parseFloat(netPnl.toFixed(2)), notes:"", screenshot:null, tags:[] });
+            pnl: parseFloat(netPnl.toFixed(2)), notes:"", screenshots:[], tags:[] });
           p.fills = [];
         }
       }
@@ -333,7 +386,7 @@ export default function App() {
         let pnl=num(g(v,pi));
         if(!pnl && en && ex) pnl = side==="long"?(ex-en)*sh:(en-ex)*sh;
         result.push({ id:++maxId, date:sessionDate(g(v,di)), time:g(v,di), symbol:sym.toUpperCase(),
-          side, entry:en, exit:ex, shares:sh, pnl:parseFloat(pnl.toFixed(2)), notes:"", screenshot:null, tags:[],
+          side, entry:en, exit:ex, shares:sh, pnl:parseFloat(pnl.toFixed(2)), notes:"", screenshots:[], tags:[],
           account:g(v,ai)||"Unassigned" });
       }
     }
@@ -380,9 +433,9 @@ export default function App() {
       date:newTrade.date||selectedDay||new Date().toISOString().split("T")[0],
       symbol:newTrade.symbol.toUpperCase(), side:newTrade.side,
       entry:en, exit:ex, shares:sh, pnl:parseFloat(pnl.toFixed(2)),
-      notes:newTrade.notes, screenshot:newTrade.screenshot, tags:newTrade.tags,
+      notes:newTrade.notes, screenshots:newTrade.screenshots, tags:newTrade.tags,
       account:newTrade.account||"Unassigned" },...p]);
-    setNewTrade({date:"",symbol:"MNQ",side:"long",entry:"",exit:"",shares:"",notes:"",screenshot:null,tags:[],account:"Unassigned"});
+    setNewTrade({date:"",symbol:"MNQ",side:"long",entry:"",exit:"",shares:"",notes:"",screenshots:[],tags:[],account:"Unassigned"});
     setModal(null);
   };
 
@@ -399,6 +452,33 @@ export default function App() {
   };
 
   const updateTrade = (id, patch) => setTrades(p=>p.map(t=>t.id===id?{...t,...patch}:t));
+
+  // ── Screenshots ──
+  // Reads every selected file as base64 and hands back the array once all are loaded.
+  const readImages = (e, onDone) => {
+    const files = [...e.target.files];
+    e.target.value = ""; // allow re-selecting the same file
+    if (!files.length) return;
+    Promise.all(files.map(f => new Promise(res => {
+      const r = new FileReader(); r.onload = ev => res(ev.target.result); r.onerror = () => res(null); r.readAsDataURL(f);
+    }))).then(imgs => onDone(imgs.filter(Boolean)));
+  };
+  const Thumbs = ({images, size, onDelete}) => images.length ? (
+    <div style={{display:"flex",gap:"8px",flexWrap:"wrap",marginTop:size>60?"12px":0}}>
+      {images.map((src,i)=>(
+        <div key={i} style={{position:"relative"}}>
+          <img src={src} alt={"chart "+(i+1)} onClick={()=>setLightbox(src)}
+            style={{height:size+"px",width:Math.round(size*1.5)+"px",objectFit:"cover",borderRadius:"6px",border:"1px solid "+S.border,cursor:"pointer",display:"block"}}/>
+          <button onClick={e=>{e.stopPropagation();onDelete(i);}} title="Remove image"
+            style={{position:"absolute",top:"-6px",right:"-6px",width:"18px",height:"18px",borderRadius:"50%",padding:0,
+                    background:"#7f1d1d",border:"1px solid "+S.border,color:"#fff",cursor:"pointer",
+                    display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <X size={11}/>
+          </button>
+        </div>
+      ))}
+    </div>
+  ) : null;
   const toggleTradeTag = (id, tag) => setTrades(p=>p.map(t=>{
     if(t.id!==id) return t;
     const has=(t.tags||[]).includes(tag);
@@ -420,12 +500,13 @@ export default function App() {
   }, [calMonth]);
 
   const dayKey = (day) => calMonth.y+"-"+String(calMonth.m+1).padStart(2,"0")+"-"+String(day).padStart(2,"0");
-  const weekPnl = (week) => week.reduce((s,day)=>{ if(!day) return s; const dd=dayMap[dayKey(day)]; return s+(dd?dd.pnl:0); },0);
+  const weekTrades = (week) => week.flatMap(day=>{ const dd=day&&dayMap[dayKey(day)]; return dd?dd.trades:[]; });
+  const weekPnl = (week) => sumUnits(weekTrades(week),pnlMode);
   const weekHasTrades = (week) => week.some(day=>day&&dayMap[dayKey(day)]);
   const monthPnl = useMemo(() => {
     const prefix = calMonth.y+"-"+String(calMonth.m+1).padStart(2,"0");
-    return Object.keys(dayMap).filter(k=>k.startsWith(prefix)).reduce((s,k)=>s+dayMap[k].pnl,0);
-  }, [dayMap, calMonth]);
+    return sumUnits(Object.keys(dayMap).filter(k=>k.startsWith(prefix)).flatMap(k=>dayMap[k].trades),pnlMode);
+  }, [dayMap, calMonth, pnlMode]);
 
   const AccountBreakdownRow = () => (
     (showAccountBreakdown && accountBreakdown.length>0) ? (
@@ -438,7 +519,7 @@ export default function App() {
             <div key={a.id} style={{background:S.panel2,border:"1px solid "+S.border,borderRadius:"10px",padding:"10px 12px"}}>
               <div style={{color:S.blueLt,fontSize:"12px",fontWeight:"600",marginBottom:"4px",
                 whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}} title={a.label}>{a.label}</div>
-              <div style={{color:a.pnl>=0?S.green:S.red,fontSize:"14px",fontWeight:"700"}}>{fmt(a.pnl,pnlMode)}</div>
+              <div style={{color:a.pnl>=0?S.green:S.red,fontSize:"14px",fontWeight:"700"}}>{fmtTrades(a.ts,pnlMode)}</div>
               <div style={{color:S.muted,fontSize:"10px",marginTop:"2px"}}>{a.n} trade{a.n!==1?"s":""} · {a.wr}% WR</div>
             </div>
           ))}
@@ -478,7 +559,7 @@ export default function App() {
       shares: totQty,
       pnl: parseFloat(sel.reduce((s,t)=>s+t.pnl,0).toFixed(2)),
       notes: sel.map(t=>t.notes).filter(Boolean).join("\n"),
-      screenshot: sel.map(t=>t.screenshot).find(Boolean)||null,
+      screenshots: sel.flatMap(tradeImages),
       tags: [...new Set(sel.flatMap(t=>t.tags||[]))],
       importId: first.importId,
       account: first.account || "Unassigned",
@@ -504,7 +585,8 @@ export default function App() {
     "Entry: "+(t.entry||"—")+(t.entryTime?" @ "+timePart(t.entryTime):""),
     "Exit: "+(t.exit||"—")+(t.time?" @ "+timePart(t.time):""),
     "Qty: "+t.shares,
-    "P&L: "+fmt(t.pnl,"dollars")+" ("+fmt(t.pnl,"ticks",t.symbol)+")",
+    "P&L: "+fmt(t.pnl,"dollars")+" ("+fmt(t.pnl,"ticks",t.symbol)+" / "+fmt(t.pnl,"points",t.symbol)+")",
+    tradeImages(t).length?"Screenshots: "+tradeImages(t).length:"",
     (t.tags||[]).length?"Tags: "+t.tags.join(", "):"",
     t.notes?"\nNotes:\n"+t.notes:"",
   ].filter(Boolean).join("\n");
@@ -518,7 +600,7 @@ export default function App() {
     const dd = dayMap[ds] || {pnl:0,n:0,trades:[]};
     const text = [
       "═══ DAY JOURNAL — "+ds+" ═══",
-      "Day P&L: "+fmt(dd.pnl,"dollars")+" ("+fmt(dd.pnl,"ticks")+")",
+      "Day P&L: "+fmt(dd.pnl,"dollars")+" ("+fmtTrades(dd.trades,"ticks")+")",
       "Trades: "+dd.n+" · Winners: "+dd.trades.filter(t=>t.pnl>0).length+" · Losers: "+dd.trades.filter(t=>t.pnl<0).length,
       dayNotes[ds]?"\nSession Notes:\n"+dayNotes[ds]:"",
       "\n─── Trades ───",
@@ -568,9 +650,12 @@ export default function App() {
       <span style={{fontWeight:"700",fontSize:"13px",color:t.pnl>=0?S.green:S.red}}>{fmt(t.pnl,pnlMode,t.symbol)}</span>
       <span style={{color:S.label,fontSize:"11px",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}} title={accountLabel(acctOf(t))}>{accountLabel(acctOf(t))}</span>
       <span style={{display:"flex",alignItems:"center",justifyContent:"center"}}>
-        {t.screenshot&&(
-          <Image size={14} color={S.blueLt} style={{cursor:"pointer"}}
-            onClick={e=>{e.stopPropagation();setLightbox(t.screenshot);}}/>
+        {tradeImages(t).length>0&&(
+          <span style={{display:"flex",alignItems:"center",gap:"2px",cursor:"pointer"}}
+            onClick={e=>{e.stopPropagation();setLightbox(tradeImages(t)[0]);}}>
+            <Image size={14} color={S.blueLt}/>
+            {tradeImages(t).length>1&&<span style={{color:S.blueLt,fontSize:"10px"}}>{tradeImages(t).length}</span>}
+          </span>
         )}
       </span>
       <span style={{display:"flex",gap:"4px",flexWrap:"wrap",overflow:"hidden"}}>
@@ -669,8 +754,8 @@ export default function App() {
             {/* Quick stats strip */}
             <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:"10px",marginBottom:"16px"}}>
               {[
-                ["Gross P&L", fmt(stats.tot,pnlMode), stats.tot>=0?S.green:S.red],
-                ["Net P&L", fmt(stats.net,pnlMode), stats.net>=0?S.green:S.red],
+                ["Gross P&L", fmtUnits(statsU.tot,pnlMode), statsU.tot>=0?S.green:S.red],
+                ["Net P&L", fmtUnits(statsU.net,pnlMode), statsU.net>=0?S.green:S.red],
                 ["Win Rate", stats.wr+"%", S.blueLt],
                 ["Trades", stats.n, S.text],
               ].map(([l,v,c])=>(
@@ -726,7 +811,7 @@ export default function App() {
                   </button>
                 </div>
                 <div style={{fontSize:"12px",color:S.muted,marginBottom:"14px"}}>
-                  Month P&L: <span style={{color:monthPnl>=0?S.green:S.red,fontWeight:"700"}}>{fmt(monthPnl,pnlMode)}</span>
+                  Month P&L: <span style={{color:monthPnl>=0?S.green:S.red,fontWeight:"700"}}>{fmtUnits(monthPnl,pnlMode)}</span>
                   {activeTags.length>0&&<span style={{marginLeft:"8px",color:S.blueLt}}>(filtered)</span>}
                 </div>
               </div>
@@ -755,13 +840,13 @@ export default function App() {
                       return (
                         <button key={ds} onClick={()=>openDay(ds)}
                           style={{background:S.panel2,borderRadius:"8px",minHeight:"62px",padding:"6px 4px",cursor:"pointer",
-                                  border:dd?(dd.pnl>=0?"1px solid #14532d":"1px solid #7f1d1d"):"1px solid transparent",
+                                  border:dd?(sumUnits(dd.trades,pnlMode)>=0?"1px solid #14532d":"1px solid #7f1d1d"):"1px solid transparent",
                                   display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:"3px"}}>
                           <span style={{fontSize:"14px",fontWeight:"600",color:S.blueLt}}>{day}</span>
                           {dd&&(
-                            <span style={{fontSize:"11px",fontWeight:"700",color:dd.pnl>=0?S.green:S.red,
+                            <span style={{fontSize:"11px",fontWeight:"700",color:sumUnits(dd.trades,pnlMode)>=0?S.green:S.red,
                               overflow:"hidden",textOverflow:"ellipsis",maxWidth:"100%",whiteSpace:"nowrap"}}>
-                              {fmt(dd.pnl,pnlMode)}
+                              {fmtTrades(dd.trades,pnlMode)}
                             </span>
                           )}
                           {hasNote&&!dd&&<span style={{width:"4px",height:"4px",borderRadius:"50%",background:S.blueLt}}/>}
@@ -777,7 +862,7 @@ export default function App() {
                       <span style={{fontSize:"9px",color:S.muted,fontWeight:"600",letterSpacing:"0.5px"}}>WK {wi+1}</span>
                       <span style={{fontSize:"11px",fontWeight:"800",color:has?(wp>=0?S.green:S.red):S.muted,
                         overflow:"hidden",textOverflow:"ellipsis",maxWidth:"100%",whiteSpace:"nowrap",padding:"0 3px"}}>
-                        {has?fmt(wp,pnlMode):"—"}
+                        {has?fmtUnits(wp,pnlMode):"—"}
                       </span>
                     </div>
                   </div>
@@ -854,20 +939,18 @@ export default function App() {
 
             {/* Screenshot */}
             <div style={{background:S.panel,border:"1px solid "+S.border,borderRadius:"12px",padding:"16px",marginBottom:"14px"}}>
-              <div style={{color:S.label,fontSize:"13px",fontWeight:"600",marginBottom:"10px"}}>Chart Screenshot</div>
+              <div style={{color:S.label,fontSize:"13px",fontWeight:"600",marginBottom:"10px"}}>Chart Screenshots</div>
               <div style={{display:"flex",alignItems:"center",gap:"12px",flexWrap:"wrap"}}>
                 <button onClick={()=>ssRef2.current.click()}
                   style={{display:"flex",alignItems:"center",gap:"6px",padding:"8px 14px",background:S.panel2,
                           border:"1px solid "+S.border,borderRadius:"8px",color:S.label,cursor:"pointer",fontSize:"12px"}}>
-                  <Image size={13}/>{selTrade.screenshot?"Replace":"Upload"}
+                  <Image size={13}/>{tradeImages(selTrade).length?"Add More":"Upload"}
                 </button>
-                <input ref={ssRef2} type="file" accept="image/*" style={{display:"none"}}
-                  onChange={e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=ev=>updateTrade(selTrade.id,{screenshot:ev.target.result});r.readAsDataURL(f);}}/>
-                {selTrade.screenshot&&(
-                  <img src={selTrade.screenshot} alt="chart" onClick={()=>setLightbox(selTrade.screenshot)}
-                    style={{maxHeight:"180px",maxWidth:"100%",borderRadius:"8px",border:"1px solid "+S.border,cursor:"pointer"}}/>
-                )}
+                <input ref={ssRef2} type="file" accept="image/*" multiple style={{display:"none"}}
+                  onChange={e=>{const id=selTrade.id;readImages(e,imgs=>setTrades(p=>p.map(t=>t.id===id?{...t,screenshots:[...tradeImages(t),...imgs]}:t)));}}/>
               </div>
+              <Thumbs images={tradeImages(selTrade)} size={120}
+                onDelete={i=>updateTrade(selTrade.id,{screenshots:tradeImages(selTrade).filter((_,j)=>j!==i)})}/>
             </div>
 
             <div style={{display:"flex",gap:"8px",flexWrap:"wrap"}}>
@@ -911,7 +994,7 @@ export default function App() {
               </div>
             )}
             <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:"10px",marginBottom:"16px"}}>
-              {[["Day P&L",fmt(dayData.pnl,pnlMode),dayData.pnl>=0?S.green:S.red],
+              {[["Day P&L",fmtTrades(dayData.trades,pnlMode),sumUnits(dayData.trades,pnlMode)>=0?S.green:S.red],
                 ["Trades",dayData.n,S.blueLt],
                 ["Winners",dayData.trades.filter(t=>t.pnl>0).length,S.green],
                 ["Losers",dayData.trades.filter(t=>t.pnl<0).length,S.red]].map(([l,v,c])=>(
@@ -948,12 +1031,12 @@ export default function App() {
         {view==="stats"&&(
           <div>
             <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:"10px",marginBottom:"16px"}}>
-              {[["Gross P&L",fmt(stats.tot,pnlMode),stats.tot>=0?S.green:S.red,TrendingUp],
-                ["Expenses",fmt(stats.totalExp,pnlMode),S.orange,Receipt],
-                ["Net P&L",fmt(stats.net,pnlMode),stats.net>=0?S.green:S.red,DollarSign],
+              {[["Gross P&L",fmtUnits(statsU.tot,pnlMode),statsU.tot>=0?S.green:S.red,TrendingUp],
+                ["Expenses",fmtUnits(statsU.totalExp,pnlMode),S.orange,Receipt],
+                ["Net P&L",fmtUnits(statsU.net,pnlMode),statsU.net>=0?S.green:S.red,DollarSign],
                 ["Win Rate",stats.wr+"%",S.blueLt,BarChart3],
-                ["Avg Win",fmt(stats.aw,pnlMode),S.green,TrendingUp],
-                ["Avg Loss",fmt(stats.al,pnlMode),S.red,TrendingDown]].map(([l,v,c,Icon])=>(
+                ["Avg Win",fmtUnits(statsU.aw,pnlMode),S.green,TrendingUp],
+                ["Avg Loss",fmtUnits(statsU.al,pnlMode),S.red,TrendingDown]].map(([l,v,c,Icon])=>(
                 <div key={l} style={{background:S.panel,border:"1px solid "+S.border,borderRadius:"12px",padding:"14px",
                   display:"flex",justifyContent:"space-between",alignItems:"center"}}>
                   <div>
@@ -1283,16 +1366,17 @@ export default function App() {
           <Field label="Notes">
             <textarea value={newTrade.notes} onChange={e=>setNewTrade({...newTrade,notes:e.target.value})} rows={2} style={{...S.inp,resize:"none"}}/>
           </Field>
-          <Field label="Chart Screenshot">
-            <div style={{display:"flex",alignItems:"center",gap:"10px",marginBottom:"14px"}}>
+          <Field label="Chart Screenshots">
+            <div style={{display:"flex",alignItems:"center",gap:"10px",flexWrap:"wrap",marginBottom:"14px"}}>
               <button onClick={()=>ssRef.current.click()}
                 style={{display:"flex",alignItems:"center",gap:"6px",padding:"7px 12px",background:S.panel2,
                         border:"1px solid "+S.border,borderRadius:"8px",color:S.label,cursor:"pointer",fontSize:"12px"}}>
-                <Image size={13}/>Upload
+                <Image size={13}/>{newTrade.screenshots.length?"Add More":"Upload"}
               </button>
-              <input ref={ssRef} type="file" accept="image/*" style={{display:"none"}}
-                onChange={e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=ev=>setNewTrade(p=>({...p,screenshot:ev.target.result}));r.readAsDataURL(f);}}/>
-              {newTrade.screenshot&&<img src={newTrade.screenshot} alt="ss" style={{height:"36px",width:"54px",objectFit:"cover",borderRadius:"4px",border:"1px solid "+S.border}}/>}
+              <input ref={ssRef} type="file" accept="image/*" multiple style={{display:"none"}}
+                onChange={e=>readImages(e,imgs=>setNewTrade(p=>({...p,screenshots:[...p.screenshots,...imgs]})))}/>
+              <Thumbs images={newTrade.screenshots} size={54}
+                onDelete={i=>setNewTrade(p=>({...p,screenshots:p.screenshots.filter((_,j)=>j!==i)}))}/>
             </div>
           </Field>
           <Btn onClick={addTrade} color={S.blue} full>Add Trade</Btn>
